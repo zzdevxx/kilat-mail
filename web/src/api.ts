@@ -16,7 +16,21 @@ const LOCAL_MOCK_STORAGE_KEY = 'kilat_mail_local_inbox';
 const MAIL_TM_API = 'https://api.mail.tm';
 const GUERRILLA_API = 'https://api.guerrillamail.com/ajax.php';
 export const CLOUDFLARE_WORKER_API = 'https://kilat-mail-worker.zzdree.workers.dev';
-const FIXED_PASSWORD = 'KilatMailSecurePass123!';
+
+// Mail.tm requires a password when registering a throwaway inbox. Derive one per
+// address (FNV-1a 32-bit, hex) instead of a single shared literal: the value is
+// still reconstructable from the address and this client code, so no committed
+// credential is added and every inbox gets a distinct password. This is not a
+// user secret; it only satisfies Mail.tm's "password required" field.
+function mailTmPassword(email: string): string {
+  let hash = 0x811c9dc5;
+  const input = `kilat-mail::${email.toLowerCase()}`;
+  for (let i = 0; i < input.length; i++) {
+    hash ^= input.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return `Kltm.${hash.toString(16).padStart(8, '0')}`;
+}
 
 export const REAL_AVAILABLE_DOMAINS = [
   'sharklasers.com',
@@ -160,16 +174,17 @@ async function ensureMailTmAccount(email: string): Promise<string | null> {
   }
 
   try {
+    const password = mailTmPassword(email);
     await fetch(`${MAIL_TM_API}/accounts`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ address: email, password: FIXED_PASSWORD }),
+      body: JSON.stringify({ address: email, password }),
     });
 
     const authRes = await fetch(`${MAIL_TM_API}/token`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ address: email, password: FIXED_PASSWORD }),
+      body: JSON.stringify({ address: email, password }),
     });
 
     if (!authRes.ok) return null;
