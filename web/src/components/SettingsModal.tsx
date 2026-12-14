@@ -50,7 +50,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </label>
             <input
               type="text"
-              placeholder="emalupe.com"
+              placeholder="sharklasers.com"
               value={domainInput}
               onChange={(e) => setDomainInput(e.target.value.toLowerCase())}
               className="w-full bg-zinc-950 border border-zinc-800 rounded-xl px-3.5 py-2.5 text-sm text-zinc-100 font-mono placeholder:text-zinc-600 focus:outline-none focus:border-emerald-500"

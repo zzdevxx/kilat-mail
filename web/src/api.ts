@@ -3,7 +3,7 @@ import { InboxItem, MessageDetail } from './types';
 // ==========================================
 // KILAT MAIL MULTI-PROVIDER REAL ENGINE
 // Providers:
-// 1. Mail.tm (@emalupe.com)
+// 1. Mail.tm (domain aktif diambil dinamis dari GET /domains; saat ini @euploading.com)
 // 2. Guerrilla Mail (@sharklasers.com, @guerrillamail.com, @pokemail.net, @spam4.me, @grr.la)
 // 3. Cloudflare Worker Native (@kilat.us.kg, @kilat.eu.org, @kilat.pp.ua)
 // ==========================================
@@ -15,7 +15,12 @@ const LOCAL_MOCK_STORAGE_KEY = 'kilat_mail_local_inbox';
 
 const MAIL_TM_API = 'https://api.mail.tm';
 const GUERRILLA_API = 'https://api.guerrillamail.com/ajax.php';
-export const CLOUDFLARE_WORKER_API = 'https://kilat-mail-worker.zzdree.workers.dev';
+const DEFAULT_WORKER_API = 'https://kilat-mail-worker.zzdree.workers.dev';
+
+// VITE_API_URL di web/.env hanya berlaku saat build (Vite inlines import.meta.env).
+// Fallback konstan menjaga perilaku lama bila env tidak diset.
+export const CLOUDFLARE_WORKER_API: string =
+  import.meta.env?.VITE_API_URL || DEFAULT_WORKER_API;
 
 // Mail.tm requires a password when registering a throwaway inbox. Derive one per
 // address (FNV-1a 32-bit, hex) instead of a single shared literal: the value is
@@ -34,7 +39,6 @@ function mailTmPassword(email: string): string {
 
 export const REAL_AVAILABLE_DOMAINS = [
   'sharklasers.com',
-  'emalupe.com',
   'guerrillamail.com',
   'pokemail.net',
   'spam4.me',
@@ -44,7 +48,64 @@ export const REAL_AVAILABLE_DOMAINS = [
   'kilat.pp.ua',
 ];
 
+// Cache domain mail.tm aktif (GET /domains) di localStorage: daftar domain mail.tm
+// berpindah-pindah (emalupe.com mati -> euploading.com per Nov 2026), jadi tidak
+// boleh di-hardcode. Fallback dipakai hanya saat fetch gagal DAN cache kosong.
+const MAIL_TM_DOMAINS_CACHE_KEY = 'kilat_mail_mailtm_domains';
+const MAIL_TM_DOMAINS_TTL_MS = 6 * 60 * 60 * 1000;
+const MAIL_TM_DOMAINS_FALLBACK = ['euploading.com'];
+
+let mailTmDomainsCache: { at: number; domains: string[] } | null = null;
+
+export async function fetchMailTmDomains(): Promise<string[]> {
+  if (mailTmDomainsCache && Date.now() - mailTmDomainsCache.at < MAIL_TM_DOMAINS_TTL_MS) {
+    return mailTmDomainsCache.domains;
+  }
+  try {
+    const cachedRaw = localStorage.getItem(MAIL_TM_DOMAINS_CACHE_KEY);
+    if (cachedRaw) {
+      const cached = JSON.parse(cachedRaw);
+      if (Array.isArray(cached.domains) && cached.domains.length > 0 && Date.now() - cached.at < MAIL_TM_DOMAINS_TTL_MS) {
+        mailTmDomainsCache = cached;
+        return cached.domains;
+      }
+    }
+  } catch {
+    // cache korup: abaikan, lanjut fetch segar
+  }
+
+  try {
+    const res = await fetch(`${MAIL_TM_API}/domains`);
+    if (!res.ok) throw new Error(`mail.tm /domains HTTP ${res.status}`);
+    const json = await res.json();
+    const domains = (json['hydra:member'] || [])
+      .filter((d: any) => d.isActive && typeof d.domain === 'string')
+      .map((d: any) => d.domain as string);
+    if (domains.length === 0) throw new Error('mail.tm tidak mengembalikan domain aktif');
+    mailTmDomainsCache = { at: Date.now(), domains };
+    localStorage.setItem(MAIL_TM_DOMAINS_CACHE_KEY, JSON.stringify(mailTmDomainsCache));
+    return domains;
+  } catch (err) {
+    console.warn('Gagal mengambil domain mail.tm, memakai fallback:', err);
+    try {
+      const cachedRaw = localStorage.getItem(MAIL_TM_DOMAINS_CACHE_KEY);
+      if (cachedRaw) {
+        const cached = JSON.parse(cachedRaw);
+        if (Array.isArray(cached.domains) && cached.domains.length > 0) return cached.domains;
+      }
+    } catch {
+      // abaikan
+    }
+    return MAIL_TM_DOMAINS_FALLBACK;
+  }
+}
+
 export function getProviderForDomain(domain: string): 'mailtm' | 'guerrilla' | 'cloudflare' {
+  // Domain mail.tm dinamis: semua domain yang aktif di mail.tm (cache
+  // fetchMailTmDomains) dipetakan ke provider 'mailtm', plus emalupe.com lama
+  // agar alamat riwayat tetap konsisten. Cache bisa kosong sebelum fetch pertama
+  // selesai, jadi pemanggil yang punya domain lengkap sebaiknya memakai
+  // resolveProviderForDomain() yang async.
   if (domain === 'emalupe.com') return 'mailtm';
   if (
     [
@@ -61,6 +122,26 @@ export function getProviderForDomain(domain: string): 'mailtm' | 'guerrilla' | '
     return 'guerrilla';
   }
   return 'cloudflare';
+}
+
+/**
+ * Versi async dari getProviderForDomain yang-aware domain mail.tm aktif.
+ * Domain yang tidak dikenal secara statis dan ada di daftar /domains mail.tm
+ * di-resolve sebagai 'mailtm'; sisanya jatuh ke logika statis (guerrilla /
+ * cloudflare native).
+ *
+ * Prioritas guerrilla di atas mail.tm dinamis disengaja: daftar /domains mail.tm
+ * sesekali memuat domain yang bertabrakan dengan domain Guerrilla, dan jalur
+ * Guerrilla sudah terbukti hidup.
+ */
+export async function resolveProviderForDomain(
+  domain: string
+): Promise<'mailtm' | 'guerrilla' | 'cloudflare'> {
+  const staticProvider = getProviderForDomain(domain);
+  if (staticProvider === 'mailtm') return 'mailtm';
+  const mailTmDomains = await fetchMailTmDomains();
+  if (mailTmDomains.includes(domain)) return 'mailtm';
+  return staticProvider;
 }
 
 /**
@@ -175,11 +256,17 @@ async function ensureMailTmAccount(email: string): Promise<string | null> {
 
   try {
     const password = mailTmPassword(email);
-    await fetch(`${MAIL_TM_API}/accounts`, {
+    const regRes = await fetch(`${MAIL_TM_API}/accounts`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ address: email, password }),
     });
+    // 201 = akun baru dibuat; status lain (mis. 422 akun sudah ada) wajar dan
+    // tetap dilanjutkan ke /token. Status lain dicatat agar kegagalan senyap
+    // (domain mati, rate limit) terlihat di console.
+    if (!regRes.ok && regRes.status !== 422) {
+      console.warn(`ensureMailTmAccount: registrasi HTTP ${regRes.status} untuk ${email}`);
+    }
 
     const authRes = await fetch(`${MAIL_TM_API}/token`, {
       method: 'POST',
@@ -187,7 +274,10 @@ async function ensureMailTmAccount(email: string): Promise<string | null> {
       body: JSON.stringify({ address: email, password }),
     });
 
-    if (!authRes.ok) return null;
+    if (!authRes.ok) {
+      console.warn(`ensureMailTmAccount: token HTTP ${authRes.status} untuk ${email}`);
+      return null;
+    }
     const tokenData = await authRes.json();
     if (tokenData.token) {
       localStorage.setItem(STORAGE_TOKEN_KEY, tokenData.token);
@@ -382,7 +472,7 @@ async function fetchCloudflareDetail(id: string): Promise<MessageDetail> {
 
 export async function fetchInbox(email: string): Promise<InboxItem[]> {
   const domain = email.split('@')[1]?.toLowerCase() || '';
-  const provider = getProviderForDomain(domain);
+  const provider = await resolveProviderForDomain(domain);
   const localMocks = getLocalMockMessages(email).map(({ body_text, body_html, ...rest }) => rest);
 
   let realItems: InboxItem[] = [];
@@ -464,7 +554,7 @@ export async function clearInbox(email: string): Promise<void> {
   }
 
   const domain = email.split('@')[1]?.toLowerCase() || '';
-  const provider = getProviderForDomain(domain);
+  const provider = await resolveProviderForDomain(domain);
 
   if (provider === 'mailtm') {
     const token = localStorage.getItem(STORAGE_TOKEN_KEY);

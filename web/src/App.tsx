@@ -12,6 +12,7 @@ import {
   deleteMessage,
   clearInbox,
   injectTestEmail,
+  fetchMailTmDomains,
   REAL_AVAILABLE_DOMAINS,
   getProviderForDomain,
 } from './api';
@@ -64,7 +65,13 @@ function playChimeSound() {
 }
 
 export function App() {
-  const availableDomains = REAL_AVAILABLE_DOMAINS;
+  // Domain mail.tm aktif di-fetch dinamis (berpindah-pindah antar provider) lalu
+  // disisipkan setelah domain Guerrilla agar pilihan domain tidak pernah basi.
+  const [mailTmDomains, setMailTmDomains] = useState<string[]>([]);
+  const availableDomains = [
+    ...REAL_AVAILABLE_DOMAINS.filter((d) => !mailTmDomains.includes(d)),
+    ...mailTmDomains,
+  ];
   const [domain, setDomain] = useState<string>(() => {
     return localStorage.getItem('kilat_mail_domain') || 'sharklasers.com';
   });
@@ -137,6 +144,17 @@ export function App() {
   const prevInboxLength = useRef<number>(0);
   const isDocumentVisible = useRef<boolean>(true);
   const currentProvider = getProviderForDomain(domain);
+
+  // Ambil daftar domain mail.tm aktif sekali per mount (api.ts meng-cache 6 jam)
+  useEffect(() => {
+    let cancelled = false;
+    fetchMailTmDomains().then((domains) => {
+      if (!cancelled) setMailTmDomains(domains);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   // Ambil latest OTP & Magic Link dari pesan masuk
   const latestOtp = inboxItems.find((i) => Boolean(i.detected_otp))?.detected_otp || '';
@@ -232,7 +250,7 @@ export function App() {
     },
     {
       q: 'Apakah saya bisa memilih domain lain yang langsung aktif?',
-      a: 'Bisa! Kami menyediakan pilihan domain global seperti @sharklasers.com, @emalupe.com, @guerrillamail.com, @pokemail.net, @spam4.me, dan @grr.la yang langsung aktif 100% saat ini juga.',
+      a: 'Bisa! Kami menyediakan pilihan domain global seperti @sharklasers.com, @guerrillamail.com, @pokemail.net, @spam4.me, dan @grr.la yang langsung aktif 100% saat ini juga, plus domain Mail.tm yang diperbarui otomatis.',
     },
     {
       q: 'Apakah Kilat Mail 100% gratis?',
